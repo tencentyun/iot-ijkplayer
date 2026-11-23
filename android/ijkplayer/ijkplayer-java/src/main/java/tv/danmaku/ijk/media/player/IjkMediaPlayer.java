@@ -159,6 +159,7 @@ public final class IjkMediaPlayer extends AbstractMediaPlayer {
     @AccessedByNative
     private int mListenerContext;
 
+    private final Object mTeardownLock = new Object();
     private SurfaceHolder mSurfaceHolder;
     private EventHandler mEventHandler;
     private PowerManager.WakeLock mWakeLock = null;
@@ -701,23 +702,27 @@ public final class IjkMediaPlayer extends AbstractMediaPlayer {
      */
     @Override
     public void release() {
-        stayAwake(false);
-        updateSurfaceScreenOn();
-        resetListeners();
-        _release();
+        synchronized (mTeardownLock) {
+            stayAwake(false);
+            updateSurfaceScreenOn();
+            resetListeners();
+            _release();
+        }
     }
 
     private native void _release();
 
     @Override
     public void reset() {
-        stayAwake(false);
-        _reset();
-        // make sure none of the listeners get called anymore
-        mEventHandler.removeCallbacksAndMessages(null);
+        synchronized (mTeardownLock) {
+            stayAwake(false);
+            _reset();
+            // make sure none of the listeners get called anymore
+            mEventHandler.removeCallbacksAndMessages(null);
 
-        mVideoWidth = 0;
-        mVideoHeight = 0;
+            mVideoWidth = 0;
+            mVideoHeight = 0;
+        }
     }
 
     private native void _reset();
