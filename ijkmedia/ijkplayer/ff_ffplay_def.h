@@ -695,6 +695,9 @@ typedef struct FFPlayer {
     SDL_SpeedSampler vfps_sampler;
     SDL_SpeedSampler vdps_sampler;
 
+    /* serializes stream_close(): release/destroy may run concurrently */
+    SDL_mutex  *close_mutex;
+
     /* filters */
     SDL_mutex  *vf_mutex;
     SDL_mutex  *af_mutex;

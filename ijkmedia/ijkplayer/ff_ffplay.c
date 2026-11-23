@@ -1093,6 +1093,21 @@ static void stream_close(FFPlayer *ffp)
     ffp->is = NULL;
 }
 
+/* Single entry point for tearing a session down.
+ * release()/reset()/the last dec_ref() can reach stream_close() from different
+ * threads at the same time; without this both would free the same VideoState
+ * and the same AVFormatContext (crash in avformat_close_input()/av_freep()). */
+static void ffp_close_stream_locked(FFPlayer *ffp)
+{
+    if (!ffp)
+        return;
+
+    SDL_LockMutex(ffp->close_mutex);
+    if (ffp->is)
+        stream_close(ffp);
+    SDL_UnlockMutex(ffp->close_mutex);
+}
+
 // FFP_MERGE: do_exit
 // FFP_MERGE: sigterm_handler
 // FFP_MERGE: video_open
@@ -3144,6 +3159,7 @@ static int read_thread(void *arg)
     FFPlayer *ffp = arg;
     VideoState *is = ffp->is;
     AVFormatContext *ic = NULL;
+    int ic_published = 0;
     int err, i, ret __unused;
     int st_index[AVMEDIA_TYPE_NB];
     AVPacket pkt1, *pkt = &pkt1;
@@ -3223,6 +3239,7 @@ static int read_thread(void *arg)
 #endif
     }
     is->ic = ic;
+    ic_published = 1;
 
     if (ffp->genpts)
         ic->flags |= AVFMT_FLAG_GENPTS;
@@ -3802,7 +3819,10 @@ static int read_thread(void *arg)
 
     ret = 0;
  fail:
-    if (ic && !is->ic)
+    /* Only this thread may close an AVFormatContext it never published.
+     * Testing is->ic instead would double-close the context once another
+     * thread has already cleared it (crash in avformat_close_input()). */
+    if (ic && !ic_published)
         avformat_close_input(&ic);
 
     if (!ffp->prepared || !is->abort_request) {
@@ -3930,7 +3950,7 @@ fail:
         /* stream_close() joins it again otherwise */
         is->video_refresh_tid = NULL;
     }
-    stream_close(ffp);
+    ffp_close_stream_locked(ffp);
     return NULL;
 }
 
@@ -4184,6 +4204,7 @@ FFPlayer *ffp_create()
         return NULL;
 
     msg_queue_init(&ffp->msg_queue);
+    ffp->close_mutex = SDL_CreateMutex();
     ffp->af_mutex = SDL_CreateMutex();
     ffp->vf_mutex = SDL_CreateMutex();
 
@@ -4202,11 +4223,7 @@ void ffp_destroy(FFPlayer *ffp)
     if (!ffp)
         return;
 
-    if (ffp->is) {
-        av_log(NULL, AV_LOG_WARNING, "ffp_destroy_ffplayer: force stream_close()");
-        stream_close(ffp);
-        ffp->is = NULL;
-    }
+    ffp_close_stream_locked(ffp);
 
     SDL_VoutFreeP(&ffp->vout);
     SDL_AoutFreeP(&ffp->aout);
@@ -4218,6 +4235,7 @@ void ffp_destroy(FFPlayer *ffp)
 
     SDL_DestroyMutexP(&ffp->af_mutex);
     SDL_DestroyMutexP(&ffp->vf_mutex);
+    SDL_DestroyMutexP(&ffp->close_mutex);
 
     msg_queue_destroy(&ffp->msg_queue);
 
@@ -4472,7 +4490,7 @@ int ffp_prepare_async_l(FFPlayer *ffp, const char *file_name)
         av_log(ffp, AV_LOG_WARNING, "%s: previous stream is still alive, closing it first\n", __func__);
         /* Only close the stream here: ffp_wait_stop_l() would also abort
          * ffp->msg_queue, which the caller has just started for this session. */
-        stream_close(ffp);
+        ffp_close_stream_locked(ffp);
     }
 
     if (ffp->is) {
@@ -4602,22 +4620,28 @@ int ffp_is_paused_l(FFPlayer *ffp)
 int ffp_stop_l(FFPlayer *ffp)
 {
     assert(ffp);
+
+    /* Under close_mutex: a concurrent stream_close() would otherwise free the
+     * VideoState between the null check and the dereferences below. */
+    SDL_LockMutex(ffp->close_mutex);
     VideoState *is = ffp->is;
     if (is) {
         is->abort_request = 1;
         toggle_pause(ffp, 1);
+
+        if (ffp->enable_accurate_seek && is->accurate_seek_mutex
+            && is->audio_accurate_seek_cond && is->video_accurate_seek_cond) {
+            SDL_LockMutex(is->accurate_seek_mutex);
+            is->audio_accurate_seek_req = 0;
+            is->video_accurate_seek_req = 0;
+            SDL_CondSignal(is->audio_accurate_seek_cond);
+            SDL_CondSignal(is->video_accurate_seek_cond);
+            SDL_UnlockMutex(is->accurate_seek_mutex);
+        }
     }
+    SDL_UnlockMutex(ffp->close_mutex);
 
     msg_queue_abort(&ffp->msg_queue);
-    if (ffp->enable_accurate_seek && is && is->accurate_seek_mutex
-        && is->audio_accurate_seek_cond && is->video_accurate_seek_cond) {
-        SDL_LockMutex(is->accurate_seek_mutex);
-        is->audio_accurate_seek_req = 0;
-        is->video_accurate_seek_req = 0;
-        SDL_CondSignal(is->audio_accurate_seek_cond);
-        SDL_CondSignal(is->video_accurate_seek_cond);
-        SDL_UnlockMutex(is->accurate_seek_mutex);
-    }
     return 0;
 }
 
@@ -4625,11 +4649,9 @@ int ffp_wait_stop_l(FFPlayer *ffp)
 {
     assert(ffp);
 
-    if (ffp->is) {
-        ffp_stop_l(ffp);
-        stream_close(ffp);
-        ffp->is = NULL;
-    }
+    /* both calls take close_mutex on their own, never nest them */
+    ffp_stop_l(ffp);
+    ffp_close_stream_locked(ffp);
     return 0;
 }
 
